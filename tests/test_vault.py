@@ -133,6 +133,7 @@ class VaultTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
 class SearchFallbackTests(unittest.TestCase):
     """A strict whole-word AND miss falls back to a relaxed, clearly marked match."""
 
