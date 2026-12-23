@@ -302,12 +302,45 @@ class Vault:
                 item["matched_terms"] = hits
                 item["query_terms"] = len(terms)
             result.append(item)
+        if result:
+            superseded = self._superseded_map(scope, [item["id"] for item in result])
+            for item in result:
+                if item["id"] in superseded:
+                    item["superseded_by"] = superseded[item["id"]]
         if strict:
             result.sort(key=lambda x: (x["kind"] != "decision", x["created_at"]), reverse=False)
         else:
             # More of the query matched first, then decisions, then oldest: the same order as a strict hit.
             result.sort(key=lambda x: (-x["matched_terms"], x["kind"] != "decision", x["created_at"]))
         return result[:limit]
+
+    def _superseded_map(self, scope, rids):
+        """Map each returned record id to the id of the record that supersedes it.
+
+        A supersede link lives inside the encrypted payload of the newer record, so the
+        first search in a write-free stretch decrypts the project's records once and the
+        result is reused until the connection writes again. A quarantined record never
+        marks another record as superseded, and when several records supersede the same
+        one the newest wins.
+        """
+        key = (self.db.total_changes, scope)
+        cached = getattr(self, "_superseded_cache", None)
+        if cached is None or cached[0] != key:
+            found = {}
+            for rid, rev, payload in self.db.execute(
+                "SELECT id,rev,payload FROM records WHERE scope=? AND quarantine=0", (scope,)
+            ).fetchall():
+                record = self.cipher.open(payload, self._aad(rid, rev, scope))
+                target = record.get("supersedes")
+                if not target or target == rid:
+                    continue
+                created = str(record.get("created_at", ""))
+                if target not in found or created > found[target][0]:
+                    found[target] = (created, rid)
+            cached = (key, {target: rid for target, (_, rid) in found.items()})
+            self._superseded_cache = cached
+        full = cached[1]
+        return {rid: full[rid] for rid in rids if rid in full}
 
     def update(
         self, project, rid, content, *, expected_revision, status=None, evidence_ids=None, quarantine=None
