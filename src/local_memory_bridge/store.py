@@ -319,11 +319,14 @@ class Vault:
 
         A supersede link lives inside the encrypted payload of the newer record, so the
         first search in a write-free stretch decrypts the project's records once and the
-        result is reused until the connection writes again. A quarantined record never
+        result is reused until this connection writes or another connection commits. A quarantined record never
         marks another record as superseded, and when several records supersede the same
         one the newest wins.
         """
-        key = (self.db.total_changes, scope)
+        # total_changes only counts writes made through this connection, so a record
+        # saved by another Vault on the same file (one MCP server per client) would not
+        # invalidate the cache. data_version changes whenever another connection commits.
+        key = (self.db.total_changes, self.db.execute("PRAGMA data_version").fetchone()[0], scope)
         cached = getattr(self, "_superseded_cache", None)
         if cached is None or cached[0] != key:
             found = {}
