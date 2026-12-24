@@ -211,6 +211,20 @@ class SupersededMarkerTests(unittest.TestCase):
         found = {item["id"]: item for item in self.v.search("p", "rollback plan")}
         self.assertNotIn("superseded_by", found[old["id"]])
 
+    def test_a_successor_saved_by_another_connection_is_seen(self):
+        from local_memory_bridge.store import Vault
+
+        old = self.v.save("p", "deploy target staging cluster", client="codex")
+        self.assertEqual(self.v.search("p", "deploy cluster")[0]["id"], old["id"])
+        self.assertNotIn("superseded_by", self.v.search("p", "deploy cluster")[0])
+
+        with Vault(Path(self.tmp.name), self.secret) as other:
+            new = other.save("p", "deploy target production cluster", kind="decision",
+                             client="claude", supersedes=old["id"])
+
+        found = {item["id"]: item for item in self.v.search("p", "deploy cluster")}
+        self.assertEqual(found[old["id"]].get("superseded_by"), new["id"])
+
     def test_unsuperseded_records_keep_their_shape(self):
         item = self.v.save("p", "plain note about deploys", client="codex")
         found = {x["id"]: x for x in self.v.search("p", "plain note")}
