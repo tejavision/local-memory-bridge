@@ -198,10 +198,20 @@ class SupersededMarkerTests(unittest.TestCase):
 
     def test_the_newest_successor_wins(self):
         old = self.v.save("p", "cache layer choice", client="codex")
-        self.v.save("p", "cache layer choice v2", client="codex", supersedes=old["id"],
-                    created_at="2026-01-01T00:00:00+00:00")
-        newest = self.v.save("p", "cache layer choice v3", client="codex", supersedes=old["id"],
-                             created_at="2026-02-01T00:00:00+00:00")
+        self.v.save(
+            "p",
+            "cache layer choice v2",
+            client="codex",
+            supersedes=old["id"],
+            created_at="2026-01-01T00:00:00+00:00",
+        )
+        newest = self.v.save(
+            "p",
+            "cache layer choice v3",
+            client="codex",
+            supersedes=old["id"],
+            created_at="2026-02-01T00:00:00+00:00",
+        )
         found = {item["id"]: item for item in self.v.search("p", "cache layer")}
         self.assertEqual(found[old["id"]]["superseded_by"], newest["id"])
 
@@ -219,8 +229,13 @@ class SupersededMarkerTests(unittest.TestCase):
         self.assertNotIn("superseded_by", self.v.search("p", "deploy cluster")[0])
 
         with Vault(Path(self.tmp.name), self.secret) as other:
-            new = other.save("p", "deploy target production cluster", kind="decision",
-                             client="claude", supersedes=old["id"])
+            new = other.save(
+                "p",
+                "deploy target production cluster",
+                kind="decision",
+                client="claude",
+                supersedes=old["id"],
+            )
 
         found = {item["id"]: item for item in self.v.search("p", "deploy cluster")}
         self.assertEqual(found[old["id"]].get("superseded_by"), new["id"])
