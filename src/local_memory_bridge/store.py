@@ -308,10 +308,24 @@ class Vault:
                 if item["id"] in superseded:
                     item["superseded_by"] = superseded[item["id"]]
         if strict:
-            result.sort(key=lambda x: (x["kind"] != "decision", x["created_at"]), reverse=False)
+            result.sort(
+                key=lambda x: (
+                    x["kind"] != "decision",
+                    "superseded_by" in x,
+                    x["created_at"],
+                )
+            )
         else:
-            # More of the query matched first, then decisions, then oldest: the same order as a strict hit.
-            result.sort(key=lambda x: (-x["matched_terms"], x["kind"] != "decision", x["created_at"]))
+            # More of the query matched first, then decisions, then current records, then oldest:
+            # the same order as a strict hit.
+            result.sort(
+                key=lambda x: (
+                    -x["matched_terms"],
+                    x["kind"] != "decision",
+                    "superseded_by" in x,
+                    x["created_at"],
+                )
+            )
         return result[:limit]
 
     def _superseded_map(self, scope, rids):
@@ -333,7 +347,12 @@ class Vault:
             for rid, rev, payload in self.db.execute(
                 "SELECT id,rev,payload FROM records WHERE scope=? AND quarantine=0", (scope,)
             ).fetchall():
-                record = self.cipher.open(payload, self._aad(rid, rev, scope))
+                try:
+                    record = self.cipher.open(payload, self._aad(rid, rev, scope))
+                except VaultError:
+                    # A damaged record must not take search down with it. It cannot
+                    # mark anything as superseded, so skip it and keep going.
+                    continue
                 target = record.get("supersedes")
                 if not target or target == rid:
                     continue
