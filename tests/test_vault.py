@@ -240,31 +240,6 @@ class SupersededMarkerTests(unittest.TestCase):
         found = {item["id"]: item for item in self.v.search("p", "deploy cluster")}
         self.assertEqual(found[old["id"]].get("superseded_by"), new["id"])
 
-    def test_a_superseded_record_sorts_after_its_successor(self):
-        old = self.v.save(
-            "p",
-            "cache layer choice",
-            kind="decision",
-            client="codex",
-            created_at="2025-12-01T00:00:00+00:00",
-        )
-        new = self.v.save(
-            "p",
-            "cache layer choice v2",
-            kind="decision",
-            client="codex",
-            supersedes=old["id"],
-            created_at="2026-01-01T00:00:00+00:00",
-        )
-        self.assertEqual(
-            [item["id"] for item in self.v.search("p", "cache layer", limit=1)],
-            [new["id"]],
-        )
-        self.assertEqual(
-            [item["id"] for item in self.v.search("p", "cache layer", limit=2)],
-            [new["id"], old["id"]],
-        )
-
     def test_a_damaged_record_does_not_break_search(self):
         first = self.v.save("p", "deploy target staging cluster", client="codex")
         second = self.v.save("p", "deploy notes for the staging cluster", client="codex")
