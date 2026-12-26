@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import heapq
 import json
 import ntpath
 from pathlib import Path
@@ -14,6 +15,8 @@ from .errors import VaultError
 from .locking import startup_lock
 
 SCHEMA = 2
+# Raise this whenever normalize() or tokens() changes, so existing vaults are reindexed on open.
+INDEX = 1
 KINDS = {"note", "decision", "preference", "conversation", "task", "handoff", "import_plan"}
 STATUSES = {"proposed", "historical", "todo", "doing", "done", "dropped", "user-confirmed"}
 
@@ -135,6 +138,7 @@ class Vault:
                         "UPDATE meta SET v=? WHERE k='check'",
                         (self.cipher.seal({"schema": SCHEMA}, b"lmb-check-v1"),),
                     )
+                self._reindex()
                 self.db.execute(f"PRAGMA user_version={SCHEMA}")
         except Exception:
             self.db.close()
@@ -188,8 +192,32 @@ class Vault:
                 raise VaultError("record_unavailable")
             return self._read(row)
 
+    def _reindex(self):
+        """Rebuild search terms written under older normalization rules, inside the open transaction."""
+        row = self.db.execute("SELECT v FROM meta WHERE k='index'").fetchone()
+        if row and self.cipher.open(row[0], b"lmb-index-v1").get("index") == INDEX:
+            return
+        self.db.execute("DELETE FROM terms")
+        for (rid,) in self.db.execute("SELECT id FROM records WHERE quarantine=0").fetchall():
+            row = self.db.execute(
+                "SELECT id,scope,rev,payload,quarantine FROM records WHERE id=?", (rid,)
+            ).fetchone()
+            try:
+                record = self._read(row)
+            except VaultError:
+                # Reading this record already fails explicitly; it must not lock every other one.
+                continue
+            self._add_terms(row[1], rid, record["content"], record["kind"] == "import_plan")
+        self.db.execute(
+            "INSERT OR REPLACE INTO meta VALUES('index',?)",
+            (self.cipher.seal({"index": INDEX}, b"lmb-index-v1"),),
+        )
+
     def _terms(self, scope, rid, content, quarantine):
         self.db.execute("DELETE FROM terms WHERE rid=?", (rid,))
+        self._add_terms(scope, rid, content, quarantine)
+
+    def _add_terms(self, scope, rid, content, quarantine):
         if not quarantine:
             self.db.executemany(
                 "INSERT INTO terms VALUES(?,?,?)",
@@ -277,42 +305,56 @@ class Vault:
         scope = self.scope(project)
         terms = [self.cipher.digest("term", scope.hex() + "\0" + word) for word in words]
         with self.lock:
-            result = self._search_terms(project, scope, terms, kinds, limit, strict=True)
+            result = self._search_terms(scope, terms, kinds, limit, strict=True)
             if not result and len(terms) > 1:
-                result = self._search_terms(project, scope, terms, kinds, limit, strict=False)
+                result = self._search_terms(scope, terms, kinds, limit, strict=False)
             return result
 
-    def _search_terms(self, project, scope, terms, kinds, limit, *, strict):
+    def _search_terms(self, scope, terms, kinds, limit, *, strict):
         placeholders = ",".join("?" for _ in terms)
         having = "HAVING COUNT(DISTINCT term)=?" if strict else "HAVING COUNT(DISTINCT term)>=1"
-        params = [scope, *terms, *([len(terms)] if strict else [])]
+        params = [scope, *terms, *([len(terms)] if strict else []), scope]
         rows = self.db.execute(
-            f"SELECT rid, COUNT(DISTINCT term) AS hits FROM terms WHERE scope=? AND term IN ({placeholders}) GROUP BY rid {having} ORDER BY rid LIMIT 200",
+            f"""SELECT r.id,r.scope,r.rev,r.payload,r.quarantine,m.hits
+                FROM (SELECT rid, COUNT(DISTINCT term) AS hits FROM terms
+                      WHERE scope=? AND term IN ({placeholders}) GROUP BY rid {having}) AS m
+                JOIN records AS r ON r.id=m.rid AND r.scope=?""",
             params,
-        ).fetchall()
-        result = []
-        for rid, hits in rows:
-            item = self.get(project, rid)
-            if kinds and item["kind"] not in kinds:
-                continue
+        )
+
+        def candidates():
+            for row in rows:
+                if row[4]:
+                    raise VaultError("record_unavailable")
+                item = self._read(row[:5])
+                if kinds and item["kind"] not in kinds:
+                    continue
+                if not strict:
+                    item["match"] = "relaxed"
+                    item["matched_terms"] = row[5]
+                    item["query_terms"] = len(terms)
+                yield item
+
+        # Kind and creation time are encrypted, so rank every match before applying
+        # the limit. Retain only the best results in memory, with IDs breaking ties.
+        def rank(item):
+            return (
+                0 if strict else -item["matched_terms"],
+                item["kind"] != "decision",
+                item["created_at"],
+                item["id"],
+            )
+
+        result = heapq.nsmallest(limit, candidates(), key=rank)
+        for item in result:
             item["content_length"] = len(item["content"])
             item["content"] = item["content"][:1200]
-            if not strict:
-                item["match"] = "relaxed"
-                item["matched_terms"] = hits
-                item["query_terms"] = len(terms)
-            result.append(item)
         if result:
             superseded = self._superseded_map(scope, [item["id"] for item in result])
             for item in result:
                 if item["id"] in superseded:
                     item["superseded_by"] = superseded[item["id"]]
-        if strict:
-            result.sort(key=lambda x: (x["kind"] != "decision", x["created_at"]), reverse=False)
-        else:
-            # More of the query matched first, then decisions, then oldest: the same order as a strict hit.
-            result.sort(key=lambda x: (-x["matched_terms"], x["kind"] != "decision", x["created_at"]))
-        return result[:limit]
+        return result
 
     def _superseded_map(self, scope, rids):
         """Map each returned record id to the id of the record that supersedes it.
@@ -437,26 +479,71 @@ class Vault:
             project, rid, item["content"], expected_revision=item["revision"], status="user-confirmed"
         )
 
-    def forget(self, project, rid):
+    def _forget_plan(self, project, rid):
+        """Compute the existing scoped deletion closure, including quarantined records."""
+        self.get(project, rid, include_quarantine=True)
+        scope = self.scope(project)
+        rows = self.db.execute("SELECT id,origin FROM records WHERE scope=?", (scope,)).fetchall()
+        records = {}
+        for candidate, origin in rows:
+            record = self.get(project, candidate, include_quarantine=True)
+            # Keep only metadata used by the closure; do not retain decrypted
+            # contents for the whole project.
+            records[candidate] = (record["kind"], record["evidence_ids"], origin)
+        remove = {rid}
+        changed = True
+        while changed:
+            changed = False
+            for candidate, (_, evidence, _) in records.items():
+                if candidate not in remove and remove.intersection(evidence):
+                    remove.add(candidate)
+                    changed = True
+        return {candidate: (records[candidate][0], records[candidate][2]) for candidate in sorted(remove)}
+
+    @classmethod
+    def preview_forget(cls, path, secret, project, rid):
+        """Read an authenticated SQLite snapshot without opening/migrating the live vault."""
+        from .adapters import sqlite_snapshot
+
+        path = Path(path)
+        # A rollback journal may contain recovery state. Do not attempt recovery
+        # or treat an immutable read of an interrupted transaction as authoritative.
+        if (path / "memory.db-journal").exists():
+            raise VaultError("forget_preview_unavailable")
+        try:
+            with sqlite_snapshot(path / "memory.db") as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 1:
+                    raise VaultError("forget_preview_requires_migration")
+                if version != SCHEMA:
+                    raise VaultError("unsupported_schema")
+                validate_layout(db)
+                snapshot = cls.__new__(cls)
+                snapshot.path, snapshot.secret, snapshot.cipher = path, secret, Cipher(secret)
+                snapshot.lock, snapshot.db = threading.RLock(), db
+                check = db.execute("SELECT v FROM meta WHERE k='check'").fetchone()
+                if not check or snapshot.cipher.open(check[0], b"lmb-check-v1") != {"schema": SCHEMA}:
+                    raise VaultError("authentication_failed")
+                plan = snapshot._forget_plan(project, rid)
+                if any(kind not in KINDS for kind, _ in plan.values()):
+                    raise VaultError("invalid_record")
+                return [{"id": candidate, "kind": kind} for candidate, (kind, _) in plan.items()]
+        except sqlite3.Error as exc:
+            raise VaultError("forget_preview_unavailable") from exc
+
+    def forget(self, project, rid, *, expected_ids=None):
         with self.transaction():
-            self.get(project, rid, include_quarantine=True)
+            plan = self._forget_plan(project, rid)
+            # Recompute under BEGIN IMMEDIATE, before any tombstone or DELETE.
+            # IDs, not a count, are compared because a concurrent replacement
+            # can leave the number of affected records unchanged.
+            if expected_ids is not None and set(plan) != set(expected_ids):
+                raise VaultError("forget_preview_changed")
             scope = self.scope(project)
-            rows = self.db.execute("SELECT id,origin FROM records WHERE scope=?", (scope,)).fetchall()
-            remove = {rid}
-            changed = True
-            while changed:
-                changed = False
-                for candidate, _ in rows:
-                    if candidate not in remove and remove.intersection(
-                        self.get(project, candidate, include_quarantine=True)["evidence_ids"]
-                    ):
-                        remove.add(candidate)
-                        changed = True
-            for candidate, origin in rows:
-                if candidate in remove:
-                    self.db.execute("INSERT OR IGNORE INTO tombstones VALUES(?,?)", (scope, origin))
-                    self.db.execute("DELETE FROM records WHERE id=?", (candidate,))
-            return len(remove)
+            for candidate, (_, origin) in plan.items():
+                self.db.execute("INSERT OR IGNORE INTO tombstones VALUES(?,?)", (scope, origin))
+                self.db.execute("DELETE FROM records WHERE id=?", (candidate,))
+            return len(plan)
 
     def status(self, project):
         with self.lock:
