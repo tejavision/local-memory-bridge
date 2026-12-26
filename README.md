@@ -1,5 +1,7 @@
 # Local Memory Bridge
 
+[العربية](README.ar.md)
+
 **Your coding assistants forget. This gives them one shared memory.**
 Decisions, tasks and handoffs you save in Claude Code are searchable in Codex
 and Antigravity — stored in one encrypted vault on your own machine, served
@@ -33,7 +35,7 @@ trade-off, and losing the key loses the vault.
 
 Something not working? See the [troubleshooting guide](docs/TROUBLESHOOTING.md).
 
-**Status:** alpha/prerelease (0.1.2), MIT. Listed in the
+**Status:** alpha/prerelease (0.1.3), MIT. Listed in the
 [Official MCP Registry](https://registry.modelcontextprotocol.io/) as
 `io.github.zeyadelshreef99/local-memory-bridge`, on
 [Glama](https://glama.ai/mcp/servers/zeyadelshreef99/local-memory-bridge)
@@ -166,7 +168,7 @@ Logs without stable session/message identities or an unambiguous timestamp fallb
 
 Antigravity checkpointed/no-WAL sources use immutable reads without creating sidecars. WAL sources use the SQLite backup API and require existing SHM. Missing SHM, unknown schemas and corrupt payloads fail explicitly. Live WAL reads use existing shared-memory coordination. Local source DB/WAL hash evidence is in `docs/antigravity-compatibility.json`; counts can change as apps create chats.
 
-Secret/medical patterns trigger redaction/quarantine before indexing. Detection cannot find every secret or patient identifier. Quarantined records are unavailable to MCP even via guessed IDs. User-side review/inclusion is explicit:
+Secret/medical patterns trigger redaction/quarantine before indexing. Detection covers common key formats, `name=value` credentials (including names such as `DB_PASSWORD` and `client_secret`), URL passwords and common Arabic labels. It cannot find every secret or patient identifier, and records saved by an older version are not rescanned. Quarantined records are unavailable to MCP even via guessed IDs. User-side review/inclusion is explicit:
 
 ```powershell
 .\.venv\Scripts\lmb.exe --project shared quarantine
@@ -186,9 +188,19 @@ Secret/medical patterns trigger redaction/quarantine before indexing. Detection 
 
 Portable backups use interactive passwords (12+ characters), standard scrypt and authenticated encryption. Restore requires a new destination and validates key/schema/database before writing. A raw database copy without its DPAPI key is not portable. Losing the DPAPI context and any portable backup/password is unrecoverable.
 
-Draft schema v1 stores migrate transactionally to v2, after an encrypted `pre-v2-*.backup`. Newer unsupported schemas refuse writes. V2 authenticates quarantine state as well as record contents/metadata.
+Draft schema v1 stores migrate transactionally to v2, after an encrypted `pre-v2-*.backup`. Newer unsupported schemas refuse writes. When a release changes how words are normalized, the search index is rebuilt once, the first time the vault is opened. Update every client that shares the vault together: a client still running an older version keeps writing old-style index entries. V2 authenticates quarantine state as well as record contents/metadata.
 
-Forget removes the selected record, linked derivatives/history/index entries and creates a keyed tombstone against re-import. It cannot identify unlinked semantic copies. Original histories, previous exports/backups and physical SSD remnants are not erased.
+Forget removes the selected record, linked derivatives/history/index entries and creates a keyed tombstone against re-import. This includes a newer decision that supersedes the selected decision, or a handoff that cites it. It cannot identify unlinked semantic copies. Original histories, previous exports/backups and physical SSD remnants are not erased.
+
+Preview first without changing the vault:
+
+```powershell
+.\.venv\Scripts\lmb.exe --project shared forget RECORD_ID --dry-run
+```
+
+The JSON preview lists only affected record IDs and kinds, not their contents. By default, `forget` prints the same list to standard error and asks for confirmation (anything other than `y` or `yes` cancels). Scripts must explicitly pass `--yes`; non-interactive use without it is refused, including end-of-file while waiting for confirmation. The final JSON result stays on standard output. Deletion recomputes the affected IDs in its transaction and refuses if the set changed after the preview: run the command again to review the new set.
+
+The preview reads an authenticated, read-only SQLite snapshot and does not initialize, migrate or reindex the vault. A legacy schema requires the normal `lmb status` open/migration before retrying. If a consistent snapshot cannot be obtained (including an active WAL without its existing shared-memory sidecar), the command refuses rather than deleting from an incomplete preview. The snapshot is limited to 512 MiB; larger vaults are refused even with `--yes`.
 
 **Plaintext warning** — `export --output NEW_FILE` writes unencrypted JSONL. Keep it out of Git and synced folders and delete it when done. Use password-encrypted `backup` and `restore` for a full vault transfer. Exports never include internal import plans. They exclude quarantined records unless you pass `--include-quarantine` and refuse to overwrite a file.
 
@@ -232,7 +244,7 @@ the deployer and has no default key.
 
 AES-256-GCM encrypts payloads/metadata; independently derived HMAC keys index words/scopes. Persistent DB indexes, WAL and checkpoints contain no plaintext snippets/search terms. Keyed indexes reveal repeated-token equality/association, sizes and activity. This does not protect against same-user malware, OS paging, original app logs or another client's logging.
 
-Storage/indexing run locally. Snippets retrieved by hosted assistants may be sent to their providers. Search is normalized Arabic/English whole-word AND search, without semantic/fuzzy matching. When the strict AND match finds no record at all, the same words are retried one by one: those results are marked `match: "relaxed"` with `matched_terms` and `query_terms`, so a caller can tell a fallback from a real hit and does not read it as "no memory". A record that a newer record supersedes carries `superseded_by: <record id>` in search results, so an outdated decision is visible as outdated instead of looking current; the superseding record is returned normally and never carries the marker. A strict hit is never mixed with fallback results.
+Storage/indexing run locally. Snippets retrieved by hosted assistants may be sent to their providers. Search is normalized Arabic/English whole-word AND search, without semantic/fuzzy matching. When the strict AND match finds no record at all, the same words are retried one by one: those results are marked `match: "relaxed"` with `matched_terms` and `query_terms`, so a caller can tell a fallback from a real hit and does not read it as "no memory". A record that a newer record supersedes carries `superseded_by: <record id>` in search results, so an outdated decision is visible as outdated instead of looking current; the record that supersedes it carries no marker of its own, unless something newer supersedes it too, so a chain shows one marker per link. A strict hit is never mixed with fallback results.
 
 Limits: 100,000 characters per record; 512 MiB per input/decompressed file; 1,000 selected files/2 GiB per preview batch; bounded MCP results. Partial, corrupt and over-limit inputs fail explicitly.
 
