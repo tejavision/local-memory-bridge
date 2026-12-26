@@ -12,9 +12,21 @@ from .errors import VaultError
 _KEYS = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[A-Z0-9]{16})\b"
 )
-_ASSIGN = re.compile(
-    r"""(?i)(?P<prefix>(?P<quote>["']?)\b(?:api[_-]?key|password|passwd|(?:access[_-]?)?token|secret|pin)\b(?P=quote)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n,;}\]]+)"""
+# A name may carry a prefix (DB_PASSWORD, client_secret, dbPassword). The prefix itself is not
+# matched, only checked, so long underscore-separated input cannot cause quadratic scanning.
+_NAME = (
+    r"(?:(?:(?<![^\W_])|(?-i:(?<=[a-z0-9])(?=[A-Z])))"
+    r"(?:api[_-]?key|(?:secret[_-]?)?access[_-]?key|(?:secret|private)[_-]?key"
+    r"|password|passwd|(?:access[_-]?)?token|secret|pin)\b"
+    r"|كلم[ةه]\s*(?:السر|المرور)|(?:الرقم|الرمز)\s*السري|باس\s?ورد)"
 )
+_ASSIGN = re.compile(
+    r"(?i)(?P<prefix>"
+    + _NAME
+    + r"""["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n,;}\]]+)"""
+)
+# Greedy up to the last @ before a slash, because an unescaped password may itself contain @.
+_URL = re.compile(r"""(?P<prefix>://[^\s/:@"'<>]{0,256}:)[^\s/"'<>]{1,1024}@""")
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
 _PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
 _MEDICAL = re.compile(r"(?i)\b(patient|mrn|diagnosis|medical record)\b|مريض|مرضى|تشخيص|رقم\s*ملف")
@@ -24,6 +36,7 @@ def sanitize(text):
     cleaned = _PEM.sub("[REDACTED PRIVATE KEY]", text)
     cleaned = _KEYS.sub("[REDACTED]", cleaned)
     cleaned = _ASSIGN.sub(lambda m: m.group("prefix") + '"[REDACTED]"', cleaned)
+    cleaned = _URL.sub(lambda m: m.group("prefix") + "[REDACTED]@", cleaned)
     cleaned = _BEARER.sub("Bearer [REDACTED]", cleaned)
     return cleaned, cleaned != text or bool(_MEDICAL.search(text))
 
