@@ -188,6 +188,10 @@ Secret/medical patterns trigger redaction/quarantine before indexing. Detection 
 
 Portable backups use interactive passwords (12+ characters), standard scrypt and authenticated encryption. Restore requires a new destination and validates key/schema/database before writing. A raw database copy without its DPAPI key is not portable. Losing the DPAPI context and any portable backup/password is unrecoverable.
 
+On Linux and macOS, where the vault key comes from `LMB_VAULT_KEY` instead of DPAPI, a portable restore accepts the backup only when `LMB_VAULT_KEY` holds the same key that created it. If the variable is unset, restore fails with `portable_restore_requires_vault_key`; if it holds a different key, restore fails with `portable_restore_key_mismatch`. Both errors are reported before the destination is created, so no partial vault directory is left behind. Back up the key together with the backup password: a different key cannot be recovered from the backup alone.
+
+A backup made on Windows cannot be restored on Linux or macOS this way, because its key is created by the vault and never shown; use `export` and `import-export` to move those records.
+
 Draft schema v1 stores migrate transactionally to v2, after an encrypted `pre-v2-*.backup`. Newer unsupported schemas refuse writes. When a release changes how words are normalized, the search index is rebuilt once, the first time the vault is opened. Update every client that shares the vault together: a client still running an older version keeps writing old-style index entries. V2 authenticates quarantine state as well as record contents/metadata.
 
 Forget removes the selected record, linked derivatives/history/index entries and creates a keyed tombstone against re-import. This includes a newer decision that supersedes the selected decision, or a handoff that cites it. It cannot identify unlinked semantic copies. Original histories, previous exports/backups and physical SSD remnants are not erased.

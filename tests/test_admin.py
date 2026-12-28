@@ -1,7 +1,9 @@
+import base64
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from local_memory_bridge.admin import backup_portable, restore_portable, export_plaintext
 from local_memory_bridge.crypto import password_unpack
@@ -50,6 +52,40 @@ class RecoveryTests(unittest.TestCase):
             restored.close()
         with self.assertRaises(VaultError):
             restore_portable(target, destination, "twelve-plus-test-password")
+
+    @unittest.skipIf(os.name == "nt", "non-Windows restore uses LMB_VAULT_KEY")
+    def test_portable_restore_on_non_windows_requires_the_same_env_key(self):
+        self.v.save("p", "PORTABLE_RESTORE_SYNTHETIC_MARKER")
+        target = self.root / "portable.lmb"
+        backup_portable(self.v, target, "twelve-plus-test-password")
+        encoded = base64.b64encode(self.secret).decode()
+        destination = self.root / "restored"
+        with mock.patch.dict(os.environ, {"LMB_VAULT_KEY": encoded}):
+            restored = restore_portable(target, destination, "twelve-plus-test-password")
+            try:
+                found = restored.search("p", "PORTABLE_RESTORE_SYNTHETIC_MARKER")
+                self.assertEqual(found[0]["content"], "PORTABLE_RESTORE_SYNTHETIC_MARKER")
+            finally:
+                restored.close()
+        self.assertFalse((destination / "vault.key").exists())
+
+    @unittest.skipIf(os.name == "nt", "non-Windows restore uses LMB_VAULT_KEY")
+    def test_portable_restore_rejects_missing_or_different_env_key_without_partial_directory(self):
+        target = self.root / "portable.lmb"
+        backup_portable(self.v, target, "twelve-plus-test-password")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            missing = self.root / "missing-key"
+            with self.assertRaises(VaultError) as ctx:
+                restore_portable(target, missing, "twelve-plus-test-password")
+            self.assertTrue(str(ctx.exception).startswith("portable_restore_requires_vault_key"))
+            self.assertFalse(missing.exists())
+        different = base64.b64encode(os.urandom(32)).decode()
+        with mock.patch.dict(os.environ, {"LMB_VAULT_KEY": different}):
+            other = self.root / "different-key"
+            with self.assertRaises(VaultError) as ctx:
+                restore_portable(target, other, "twelve-plus-test-password")
+            self.assertTrue(str(ctx.exception).startswith("portable_restore_key_mismatch"))
+            self.assertFalse(other.exists())
 
     def test_bad_backup_never_creates_a_destination(self):
         bad = self.root / "bad.lmb"

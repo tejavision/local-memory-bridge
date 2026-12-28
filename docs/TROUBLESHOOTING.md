@@ -25,6 +25,21 @@ has not picked up the new registration yet.
    Registration alone does not make tools appear in an already-running
    client.
 
+## `portable_restore_requires_vault_key` or `portable_restore_key_mismatch`
+
+**Symptom:** `lmb restore` on Linux or macOS reports
+`portable_restore_requires_vault_key` or `portable_restore_key_mismatch` and
+creates no destination directory.
+
+**Cause:** a portable backup contains the vault key it was made with, and
+non-Windows systems take the current vault key from `LMB_VAULT_KEY`. Restore
+refuses when the variable is unset or holds a key that differs from the
+backup's key. The destination is not created on either error.
+
+**Fix:** export the `LMB_VAULT_KEY` that was used to create the backup, then
+run `restore` again. A different key cannot be re-encrypted from the backup
+alone; use the original key and backup password together.
+
 ## `invalid_env_key_not_base64`, or startup refuses on Linux/macOS/container
 
 **Symptom:** on a non-Windows system, startup fails with

@@ -10,13 +10,16 @@ base64, exactly 32 bytes once decoded). Standard base64 means the ``+``,
 rejected with ``invalid_env_key_not_base64``. This is an explicit opt-in:
 whoever can read the process environment can read the vault, which is
 weaker than DPAPI. Without the variable, non-Windows startup still refuses
-to run.
+to run. A portable restore on non-Windows needs LMB_VAULT_KEY to match the
+key carried by the backup (``portable_restore_requires_vault_key`` or
+``portable_restore_key_mismatch`` otherwise).
 """
 
 import base64
 import binascii
 import ctypes
 from ctypes import wintypes
+import hmac
 import os
 from pathlib import Path
 import subprocess
@@ -128,6 +131,25 @@ def _env_key() -> bytes | None:
     if len(secret) != 32:
         raise VaultError("invalid_env_key_length")
     return secret
+
+
+def require_matching_env_key(secret: bytes) -> None:
+    """Check the explicit non-Windows key before a portable restore writes.
+
+    A portable backup carries the vault key it was made with. On non-Windows
+    systems the vault key comes from LMB_VAULT_KEY, so a restore can only use
+    the backup when that variable holds the same key. Windows keeps using
+    DPAPI and skips this check.
+    """
+    if os.name == "nt":
+        return
+    current = _env_key()
+    if current is None:
+        raise VaultError(
+            "portable_restore_requires_vault_key: set LMB_VAULT_KEY to the key the backup was made with"
+        )
+    if not hmac.compare_digest(current, secret):
+        raise VaultError("portable_restore_key_mismatch: LMB_VAULT_KEY does not match the key in the backup")
 
 
 def install_key(vault: Path, secret: bytes):

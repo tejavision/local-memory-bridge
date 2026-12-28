@@ -11,7 +11,7 @@ from .adapters import MAX_INPUT, MAX_LINE
 from .crypto import Cipher, password_pack, password_unpack
 from .errors import VaultError
 from .imports import sanitize
-from .keys import install_key, restrict_directory
+from .keys import install_key, require_matching_env_key, restrict_directory
 from .store import KINDS, SCHEMA, STATUSES, Vault, valid_timestamp, validate_layout
 
 EXPORT_VERSION = 1
@@ -71,13 +71,17 @@ def restore_portable(source, destination, password):
         raise VaultError("invalid_backup_database") from exc
     finally:
         check.close()
+    # On non-Windows the vault key comes from LMB_VAULT_KEY. Check it before
+    # creating the destination so a missing or different key leaves no folder.
+    require_matching_env_key(secret)
     try:
         destination.mkdir(mode=0o700)
     except FileExistsError as exc:
         raise VaultError("restore_destination_exists") from exc
     try:
         restrict_directory(destination)
-        install_key(destination, secret)
+        if os.name == "nt":
+            install_key(destination, secret)
         _write_new(destination / "memory.db", db_bytes)
         return Vault(destination, secret)
     except BaseException:
