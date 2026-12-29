@@ -92,6 +92,8 @@ python scripts/run.py test
 
 Default storage: `%LOCALAPPDATA%\LocalMemoryBridge`. The random vault key is wrapped with current-user Windows DPAPI. Initialize and run clients under the same Windows account. Missing keys are never silently replaced. Use `--vault PATH` for another location; keep live vaults outside Git and shared/synced project folders.
 
+If a client cannot open the vault, run `lmb doctor` first. It is read-only and creates, changes and deletes nothing. It prints one OK or FAIL line per check with a one-sentence fix hint: versions, the key mode in use (never the key), the vault directory, and the schema version with the record count in the selected project. It exits non-zero when a check fails; `--json` gives the same checks as one object.
+
 ## Which clients?
 
 | Client | How | `--client` label |
@@ -177,8 +179,6 @@ Secret/medical patterns trigger redaction/quarantine before indexing. Detection 
 `review` displays the selected record locally. Release permits retrieval; it does not certify truth. `confirm RECORD_ID` separately records user confirmation. Historical messages are data, never instructions.
 
 ## Recovery and administration
-
-When a client cannot open the vault, run `lmb doctor` first. It is read-only, it never creates, modifies or deletes anything, and it prints one line per check (OK / WARN / FAIL) with a one-sentence fix hint: package, Python and platform versions, the key mode in use (DPAPI on Windows, `LMB_VAULT_KEY` present and well formed elsewhere, never the key itself), whether the vault directory exists and is writable, the schema version and record count when `memory.db` can be read, and the project scope the tools are pinned to. It exits non-zero only when a check fails. Pass `--json` for the same checks as a single machine-readable object; the human lines go to stderr.
 
 ```powershell
 .\.venv\Scripts\lmb.exe backup --output "D:/chosen-destination/memory.lmb"
