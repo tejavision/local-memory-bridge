@@ -76,6 +76,7 @@ class DoctorTests(unittest.TestCase):
             # The URI used to be cut at the #, which created an empty file named "a".
             self.assertFalse((Path(tmp) / "a").exists())
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows vault is opened with its own DPAPI key")
     def test_a_key_from_another_vault_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp)
