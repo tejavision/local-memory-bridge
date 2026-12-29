@@ -97,13 +97,29 @@ def _watch(vault, args):
         return {"stopped": True, **dict(totals)}
 
 
+def _doctor_read_only_uri(database):
+    """A URI that opens the vault read-only without creating files beside it.
+
+    SQLite creates -wal and -shm files for a WAL database even with mode=ro, so a closed vault is
+    opened immutable, which skips them. A vault that has a -wal file is live: immutable would then
+    read a stale snapshot, so only mode=ro is used. as_uri() escapes characters such as # that would
+    otherwise cut the URI short and drop mode=ro.
+    """
+    uri = database.resolve().as_uri()
+    if (database.parent / (database.name + "-wal")).exists():
+        return uri + "?mode=ro"
+    return uri + "?mode=ro&immutable=1"
+
+
 def doctor(args):
     """Read-only setup diagnosis. Never creates, modifies or deletes anything."""
     import platform
     import sqlite3
 
-    from .keys import ENV_KEY_VAR, _env_key
+    from .crypto import Cipher
     from .errors import VaultError
+    from .keys import ENV_KEY_VAR, _env_key, load_key
+    from .store import SCHEMA, scope_name, validate_layout
 
     checks = []
 
@@ -114,19 +130,38 @@ def doctor(args):
     add("OK", "python", platform.python_version())
     add("OK", "platform", f"{platform.system()} {platform.release()}")
 
+    secret = None
     if os.name == "nt":
         add("OK", "key_mode", "DPAPI, current Windows user")
+    elif not os.environ.get(ENV_KEY_VAR, "").strip():
+        add(
+            "FAIL",
+            "key_mode",
+            f"{ENV_KEY_VAR} is not set",
+            f"export {ENV_KEY_VAR} to a base64-encoded 32-byte key",
+        )
     else:
-        if not os.environ.get(ENV_KEY_VAR, "").strip():
-            add("FAIL", "key_mode", f"{ENV_KEY_VAR} is not set",
-                f"export {ENV_KEY_VAR} to a base64-encoded 32-byte key")
-        else:
-            try:
-                _env_key()
-                add("OK", "key_mode", f"{ENV_KEY_VAR} present and well formed")
-            except VaultError as exc:
-                add("FAIL", "key_mode", f"{ENV_KEY_VAR} is not usable: {exc}",
-                    "the key must be standard base64 of exactly 32 bytes")
+        try:
+            secret = _env_key()
+            add("OK", "key_mode", f"{ENV_KEY_VAR} present and well formed")
+        except VaultError as exc:
+            add(
+                "FAIL",
+                "key_mode",
+                f"{ENV_KEY_VAR} is not usable: {exc}",
+                "the key must be standard base64 of exactly 32 bytes",
+            )
+
+    try:
+        scope_name(args.project)
+        add("OK", "project", f"{args.project} (tools are pinned to this project)")
+    except VaultError:
+        add(
+            "FAIL",
+            "project",
+            f"{args.project} is not a valid project name",
+            "use a name of at most 2048 characters",
+        )
 
     vault = Path(args.vault)
     if not vault.exists():
@@ -135,26 +170,91 @@ def doctor(args):
         add("FAIL", "vault", f"{vault} is not a directory", "pass --vault with a directory")
     else:
         writable = os.access(vault, os.W_OK)
-        add("OK" if writable else "FAIL", "vault",
+        add(
+            "OK" if writable else "FAIL",
+            "vault",
             f"{vault} ({'writable' if writable else 'not writable'})",
-            "" if writable else "fix ownership or permissions on the vault directory")
+            "" if writable else "fix ownership or permissions on the vault directory",
+        )
         database = vault / "memory.db"
         if not database.exists():
-            add("WARN", "schema", "memory.db is missing", "run `lmb init` to create the vault")
+            add("FAIL", "schema", "memory.db is missing", "run `lmb init` to create the vault")
         else:
-            try:
-                connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+            if secret is None and os.name == "nt":
+                # A Windows vault is opened with the DPAPI-wrapped key beside it. Without that file
+                # nothing can read the vault, and it is never recreated.
+                if not (vault / "vault.key").exists():
+                    add(
+                        "FAIL",
+                        "key_mode",
+                        "vault.key is missing",
+                        "restore vault.key for this vault; it cannot be recreated",
+                    )
+                else:
+                    try:
+                        secret = load_key(vault)
+                    except VaultError as exc:
+                        add(
+                            "FAIL",
+                            "key_mode",
+                            f"the vault key is not usable: {exc}",
+                            "restore vault.key for this Windows user",
+                        )
+            if secret is not None:
                 try:
-                    version = connection.execute("PRAGMA user_version").fetchone()[0]
-                    records = connection.execute("SELECT COUNT(*) FROM records").fetchone()[0]
-                finally:
-                    connection.close()
-                add("OK", "schema", f"version {version}, {records} record(s)")
-            except sqlite3.Error as exc:
-                add("FAIL", "schema", f"memory.db is unreadable: {exc}",
-                    "check that the file is a vault and that no other process holds it")
-
-    add("OK", "project", f"{args.project} (tools are pinned to this project)")
+                    connection = sqlite3.connect(_doctor_read_only_uri(database), uri=True)
+                    try:
+                        version = connection.execute("PRAGMA user_version").fetchone()[0]
+                        if version == 0:
+                            add(
+                                "FAIL",
+                                "schema",
+                                "memory.db holds no vault",
+                                "run `lmb init` to create the vault",
+                            )
+                        elif version not in (1, SCHEMA):
+                            add(
+                                "FAIL",
+                                "schema",
+                                f"unsupported schema version {version}",
+                                f"this build reads schema 1 and {SCHEMA}",
+                            )
+                        else:
+                            validate_layout(connection)
+                            cipher = Cipher(secret)
+                            check = connection.execute("SELECT v FROM meta WHERE k='check'").fetchone()
+                            try:
+                                matches = bool(check) and cipher.open(check[0], b"lmb-check-v1") == {
+                                    "schema": version
+                                }
+                            except VaultError:
+                                matches = False
+                            if not matches:
+                                add(
+                                    "FAIL",
+                                    "schema",
+                                    "the key does not belong to this vault",
+                                    "pass the key this vault was created with",
+                                )
+                            else:
+                                scope = cipher.digest("project", scope_name(args.project))
+                                records = connection.execute(
+                                    "SELECT COUNT(*) FROM records WHERE scope=?", (scope,)
+                                ).fetchone()[0]
+                                add(
+                                    "OK",
+                                    "schema",
+                                    f"version {version}, {records} record(s) in project {args.project}",
+                                )
+                    finally:
+                        connection.close()
+                except (sqlite3.Error, VaultError) as exc:
+                    add(
+                        "FAIL",
+                        "schema",
+                        f"memory.db is unreadable: {exc}",
+                        "check that the file is a vault and that no other process holds it",
+                    )
 
     failed = any(item["status"] == "FAIL" for item in checks)
     if not getattr(args, "json", False):
